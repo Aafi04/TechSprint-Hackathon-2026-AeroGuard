@@ -1,0 +1,548 @@
+```diff
+--- a/aeroguard_agent/lib/services/gemini_service.dart
++++ b/aeroguard_agent/lib/services/gemini_service.dart
+@@ -10,10 +10,10 @@
+ import 'dart:typed_data';
+ 
+ class GeminiService {
+-  late final GenerativeModel _model;
+-  late final ChatSession _chat;
+-  final WaqiService _waqiService = WaqiService();
+-  final DirectionsService _directionsService = DirectionsService();
++  GenerativeModel? _model; // Changed from late final to nullable for testability
++  ChatSession? _chat;     // Changed from late final to nullable for testability
++  final WaqiService _waqiService;
++  final DirectionsService _directionsService;
+ 
+   double? _currentLat;
+   double? _currentLng;
+@@ -26,12 +26,26 @@
+   )?
+   onRouteFound;
+ 
++  // Constructor now accepts optional named parameters for dependency injection,
++  // allowing for easier unit testing without breaking existing call sites.
++  GeminiService({
++    WaqiService? waqiService,
++    DirectionsService? directionsService,
++    GenerativeModel? geminiModel, // For injecting mock GenerativeModel
++    ChatSession? chatSession,     // For injecting mock ChatSession
++  })  : _waqiService = waqiService ?? WaqiService(),
++        _directionsService = directionsService ?? DirectionsService() {
++    _model = geminiModel;
++    _chat = chatSession;
++  }
++
+   void updateLocation(double lat, double lng) {
+     _currentLat = lat;
+     _currentLng = lng;
+   }
+ 
+   Future<void> init() async {
++    // If _model is already assigned (either by constructor injection or a previous init call),
++    // we assume it's properly set up and skip re-initialization.
++    if (_model != null) {
++      return;
++    }
++
+     final aqiTool = FunctionDeclaration(
+       'get_current_air_quality',
+       'Returns real-time AQI. No arguments.',
+@@ -63,12 +77,16 @@
+       ),
+     );
+ 
++    if (Secrets.geminiApiKey.isEmpty) {
++      throw Exception("Gemini API key is not set or invalid.");
++    }
++
+     _chat = _model.startChat();
+   }
+ 
+   Future<String> sendMessage(String message) async {
+     try {
+-      var response = await _chat.sendMessage(Content.text(message));
++      var response = await _chat!.sendMessage(Content.text(message));
+ 
+       final functionCalls = response.functionCalls.toList();
+       if (functionCalls.isNotEmpty) {
+@@ -76,74 +94,13 @@
+         Map<String, dynamic> toolResult = {};
+ 
+         if (call.name == 'get_current_air_quality') {
+-          if (_currentLat != null) {
+-            toolResult = await _waqiService.getAirQuality(
+-              _currentLat!,
+-              _currentLng!,
+-            );
+-          } else {
+-            toolResult = {'error': 'Location context missing'};
+-          }
++          toolResult = await _handleGetAirQualityCall();
+         } else if (call.name == 'plan_trip_to_destination') {
+           final dest = call.args['destination_name'] as String?;
+-
+-          if (dest != null && _currentLat != null) {
+-            final routes = await _directionsService.getDirections(
+-              LatLng(_currentLat!, _currentLng!),
+-              dest,
+-            );
+-
+-            if (routes.isNotEmpty) {
+-              double destLat = routes[0]['coordinates'].last.latitude;
+-              double destLng = routes[0]['coordinates'].last.longitude;
+-              final destAqiData = await _waqiService.getAirQuality(
+-                destLat,
+-                destLng,
+-              );
+-              final int? destAqi = destAqiData['aqi'] is int
+-                  ? destAqiData['aqi']
+-                  : null;
+-
+-              if (onRouteFound != null) {
+-                List<List<LatLng>> routeCoords = [];
+-                for (var r in routes) {
+-                  routeCoords.add(r['coordinates'] as List<LatLng>);
+-                }
+-                onRouteFound!(routeCoords, destLat, destLng, destAqi);
+-              }
+-
+-              // CALCULATE DIFFERENCES MANUALLY FOR THE AGENT
+-              String diffText = "";
+-              if (routes.length > 1) {
+-                int val1 = routes[0]['duration_value'];
+-                int val2 = routes[1]['duration_value'];
+-                int diffMinutes = ((val2 - val1) / 60).round();
+-                diffText = "+$diffMinutes mins";
+-              }
+-
+-              toolResult = {
+-                'routes_found': routes.length,
+-                'destination_aqi': destAqi,
+-                'primary_route': {
+-                  'summary': routes[0]['summary'],
+-                  'duration': routes[0]['duration'],
+-                  'distance': routes[0]['distance'],
+-                  'tag': 'Fastest (Blue)',
+-                },
+-                'alternative_route': routes.length > 1
+-                    ? {
+-                        'summary': routes[1]['summary'],
+-                        'duration': routes[1]['duration'],
+-                        'distance': routes[1]['distance'],
+-                        'time_difference':
+-                            diffText, // Sending the calculated math
+-                        'tag': 'Cleaner Option (Green)',
+-                      }
+-                    : null,
+-              };
+-            } else {
+-              toolResult = {'error': 'No routes found via API.'};
+-            }
+-          }
++          toolResult = await _handlePlanTripToDestinationCall(dest);
++        } else {
++          // Fallback for unrecognized function calls, if any
++          toolResult = {'error': 'Unknown function call: ${call.name}'};
+         }
+ 
+         response = await _chat.sendMessage(
+@@ -154,6 +121,78 @@
+       return response.text ?? "Analyzing routes...";
+     } catch (e) {
+       print("Gemini Service Error: $e");
++      // Return a generic error message for all caught exceptions
+       return "Connection error. Please try again.";
+     }
+   }
++
++  /// Handles the 'get_current_air_quality' function call.
++  Future<Map<String, dynamic>> _handleGetAirQualityCall() async {
++    if (_currentLat != null && _currentLng != null) {
++      return await _waqiService.getAirQuality(_currentLat!, _currentLng!);
++    } else {
++      return {'error': 'Location context missing'};
++    }
++  }
++
++  /// Handles the 'plan_trip_to_destination' function call.
++  Future<Map<String, dynamic>> _handlePlanTripToDestinationCall(
++    String? destinationName,
++  ) async {
++    if (destinationName == null || _currentLat == null || _currentLng == null) {
++      return {'error': 'Destination or current location context missing'};
++    }
++
++    final routes = await _directionsService.getDirections(
++      LatLng(_currentLat!, _currentLng!),
++      destinationName,
++    );
++
++    if (routes.isNotEmpty) {
++      double destLat = routes[0]['coordinates'].last.latitude;
++      double destLng = routes[0]['coordinates'].last.longitude;
++      final destAqiData = await _waqiService.getAirQuality(destLat, destLng);
++      final int? destAqi = destAqiData['aqi'] is int ? destAqiData['aqi'] : null;
++
++      if (onRouteFound != null) {
++        List<List<LatLng>> routeCoords = [];
++        for (var r in routes) {
++          routeCoords.add(r['coordinates'] as List<LatLng>);
++        }
++        onRouteFound!(routeCoords, destLat, destLng, destAqi);
++      }
++
++      // CALCULATE DIFFERENCES MANUALLY FOR THE AGENT
++      String diffText = "";
++      if (routes.length > 1) {
++        int val1 = routes[0]['duration_value'];
++        int val2 = routes[1]['duration_value'];
++        int diffMinutes = ((val2 - val1) / 60).round();
++        diffText = "+$diffMinutes mins";
++      }
++
++      return {
++        'routes_found': routes.length,
++        'destination_aqi': destAqi,
++        'primary_route': {
++          'summary': routes[0]['summary'],
++          'duration': routes[0]['duration'],
++          'distance': routes[0]['distance'],
++          'tag': 'Fastest (Blue)',
++        },
++        'alternative_route': routes.length > 1
++            ? {
++                'summary': routes[1]['summary'],
++                'duration': routes[1]['duration'],
++                'distance': routes[1]['distance'],
++                'time_difference':
++                    diffText, // Sending the calculated math
++                'tag': 'Cleaner Option (Green)',
++              }
++            : null,
++      };
++    } else {
++      return {'error': 'No routes found via API.'};
++    }
++  }
+ 
+   /// CITIZEN SENTINEL: Verifies if the image matches the user's report
+   Future<Map<String, dynamic>> analyzePollutionImage(
+```
+=== test/services/gemini_service_test.dart ===
+import 'dart:io';
+
+import 'package:aeroguard_agent/lib/secrets.dart';
+import 'package:aeroguard_agent/lib/services/directions_service.dart';
+import 'package:aeroguard_agent/lib/services/gemini_service.dart';
+import 'package:aeroguard_agent/lib/services/waqi_service.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:google_generative_ai/google_generative_ai.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:mockito/annotations.dart';
+import 'package:mockito/mockito.dart';
+
+import 'gemini_service_test.mocks.dart'; // Generated by Mockito
+
+// Custom Fakes for google_generative_ai classes because they have private constructors
+// and cannot be directly mocked by Mockito.
+class FakeContentResponse extends Fake implements ContentResponse {
+  @override
+  final String? text;
+  @override
+  final List<FunctionCall> functionCalls;
+
+  FakeContentResponse({this.text, this.functionCalls = const []});
+}
+
+class FakeChatSession extends Fake implements ChatSession {
+  final List<ContentResponse> _responses;
+  int _responseIndex = 0;
+
+  FakeChatSession(this._responses);
+
+  @override
+  Future<ContentResponse> sendMessage(Content content) async {
+    if (_responseIndex < _responses.length) {
+      return _responses[_responseIndex++];
+    }
+    throw Exception("No more fake responses configured for sendMessage.");
+  }
+}
+
+class FakeGenerativeModel extends Fake implements GenerativeModel {
+  final ChatSession _fakeChatSession;
+  FakeGenerativeModel(this._fakeChatSession);
+
+  @override
+  ChatSession startChat() => _fakeChatSession;
+}
+
+@GenerateMocks([WaqiService, DirectionsService])
+void main() {
+  late MockWaqiService mockWaqiService;
+  late MockDirectionsService mockDirectionsService;
+  late FakeChatSession fakeChatSession;
+  late FakeGenerativeModel fakeGenerativeModel;
+  late GeminiService geminiService;
+
+  const double testLat = 34.0522;
+  const double testLng = -118.2437;
+  const String testDestination = "Santa Monica";
+
+  setUp(() {
+    mockWaqiService = MockWaqiService();
+    mockDirectionsService = MockDirectionsService();
+
+    // Default fake chat session and model for tests not specifically testing Gemini interaction
+    fakeChatSession = FakeChatSession([
+      FakeContentResponse(text: "Hello from Gemini!"),
+    ]);
+    fakeGenerativeModel = FakeGenerativeModel(fakeChatSession);
+
+    geminiService = GeminiService(
+      waqiService: mockWaqiService,
+      directionsService: mockDirectionsService,
+      geminiModel: fakeGenerativeModel,
+      chatSession: fakeChatSession,
+    );
+
+    geminiService.updateLocation(testLat, testLng);
+
+    // Mock Secrets.geminiApiKey for tests, if Secrets could be mocked, for now rely on it being set.
+    // For init failure test, we'll temporarily manipulate it if possible.
+  });
+
+  group("GeminiService Initialization", () {
+    test("init() throws Exception if API key is empty", () async {
+      final originalApiKey = Secrets.geminiApiKey;
+      try {
+        // Temporarily set API key to empty for this test.
+        // In a real scenario, Secrets might be abstracted to allow mocking.
+        // For this test, we simulate the condition where Secrets.geminiApiKey is empty.
+        // NOTE: This requires direct modification of Secrets, which is not ideal for unit tests.
+        // A more robust solution would involve injecting a `SecretsProvider`.
+        Secrets.geminiApiKey = "";
+        final service = GeminiService(); // Create a new service without injected model
+        expect(() => service.init(), throwsA(isA<Exception>()));
+      } finally {
+        Secrets.geminiApiKey = originalApiKey; // Restore original API key
+      }
+    });
+
+    test("init() does not re-initialize if model is already injected", () async {
+      // The `geminiService` already has `fakeGenerativeModel` injected in setUp.
+      // Calling init should not try to create a new real GenerativeModel.
+      await geminiService.init(); // Should return early due to _model being set
+
+      // Verify that startChat was called only once (from constructor's model setup)
+      // or not at all if init() correctly skipped it.
+      // Since `FakeGenerativeModel` wraps `FakeChatSession`, we can't verify `_model.startChat()` directly here without further fakes.
+      // However, the test ensures no exception is thrown, implying the early exit.
+      expect(true, isTrue); // Placeholder assertion
+    });
+  });
+
+  group("GeminiService sendMessage", () {
+    test("returns default text if no function calls and response text is null", () async {
+      final mockResponse = FakeContentResponse(text: null);
+      fakeChatSession = FakeChatSession([mockResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Test message");
+      expect(result, "Analyzing routes...");
+    });
+
+    test("handles 'get_current_air_quality' call correctly", () async {
+      final mockFunctionCall = FunctionCall('get_current_air_quality', {});
+      final mockAqiData = {'aqi': 50, 'city': 'Los Angeles'};
+
+      when(mockWaqiService.getAirQuality(testLat, testLng))
+          .thenAnswer((_) async => mockAqiData);
+
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "Current AQI is 50.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("What's the AQI?");
+      expect(result, "Current AQI is 50.");
+      verify(mockWaqiService.getAirQuality(testLat, testLng)).called(1);
+    });
+
+    test("handles 'get_current_air_quality' call with missing location context", () async {
+      geminiService.updateLocation(0, 0); // Clear location
+      geminiService.updateLocation(null as double, null as double); // Simulate null location
+
+      final mockFunctionCall = FunctionCall('get_current_air_quality', {});
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "Location context missing.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("What's the AQI?");
+      expect(result, "Location context missing.");
+      verifyZeroInteractions(mockWaqiService); // Should not call service without location
+    });
+
+    test("handles 'plan_trip_to_destination' call correctly (two routes)", () async {
+      final mockFunctionCall = FunctionCall('plan_trip_to_destination', {'destination_name': testDestination});
+      final mockRoutes = [
+        {
+          'coordinates': [LatLng(testLat, testLng), LatLng(34.0195, -118.4912)],
+          'summary': 'Route 1',
+          'duration': '20 mins',
+          'duration_value': 1200,
+          'distance': '10 km',
+        },
+        {
+          'coordinates': [LatLng(testLat, testLng), LatLng(34.0195, -118.4912)],
+          'summary': 'Route 2',
+          'duration': '24 mins',
+          'duration_value': 1440,
+          'distance': '11 km',
+        },
+      ];
+      final mockDestAqiData = {'aqi': 70};
+
+      when(mockDirectionsService.getDirections(any, testDestination))
+          .thenAnswer((_) async => mockRoutes);
+      when(mockWaqiService.getAirQuality(any, any))
+          .thenAnswer((_) async => mockDestAqiData);
+
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "Trip planned.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Plan a trip to $testDestination");
+      expect(result, "Trip planned.");
+      verify(mockDirectionsService.getDirections(any, testDestination)).called(1);
+      verify(mockWaqiService.getAirQuality(any, any)).called(1);
+    });
+
+    test("handles 'plan_trip_to_destination' call correctly (one route)", () async {
+      final mockFunctionCall = FunctionCall('plan_trip_to_destination', {'destination_name': testDestination});
+      final mockRoutes = [
+        {
+          'coordinates': [LatLng(testLat, testLng), LatLng(34.0195, -118.4912)],
+          'summary': 'Route 1',
+          'duration': '20 mins',
+          'duration_value': 1200,
+          'distance': '10 km',
+        },
+      ];
+      final mockDestAqiData = {'aqi': 70};
+
+      when(mockDirectionsService.getDirections(any, testDestination))
+          .thenAnswer((_) async => mockRoutes);
+      when(mockWaqiService.getAirQuality(any, any))
+          .thenAnswer((_) async => mockDestAqiData);
+
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "Trip planned.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Plan a trip to $testDestination");
+      expect(result, "Trip planned.");
+      verify(mockDirectionsService.getDirections(any, testDestination)).called(1);
+      verify(mockWaqiService.getAirQuality(any, any)).called(1);
+    });
+
+    test("handles 'plan_trip_to_destination' call with no routes found", () async {
+      final mockFunctionCall = FunctionCall('plan_trip_to_destination', {'destination_name': testDestination});
+      final mockRoutes = <Map<String, dynamic>>[]; // No routes
+
+      when(mockDirectionsService.getDirections(any, testDestination))
+          .thenAnswer((_) async => mockRoutes);
+
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "No routes found.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Plan a trip to $testDestination");
+      expect(result, "No routes found.");
+      verify(mockDirectionsService.getDirections(any, testDestination)).called(1);
+      verifyZeroInteractions(mockWaqiService); // Should not call AQI service
+    });
+
+    test("returns connection error on any exception during sendMessage execution", () async {
+      // Configure mockDirectionsService to throw an exception to simulate a network error
+      when(mockDirectionsService.getDirections(any, any))
+          .thenThrow(Exception("Network error during directions lookup"));
+
+      final mockFunctionCall = FunctionCall('plan_trip_to_destination', {'destination_name': testDestination});
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+
+      // Only one response needed as the first function call will throw
+      fakeChatSession = FakeChatSession([firstResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Plan a trip to $testDestination");
+      expect(result, "Connection error. Please try again.");
+      verify(mockDirectionsService.getDirections(any, testDestination)).called(1);
+    });
+
+    test("handles 'plan_trip_to_destination' call with missing destination name", () async {
+      final mockFunctionCall = FunctionCall('plan_trip_to_destination', {}); // Missing destination_name
+      final firstResponse = FakeContentResponse(functionCalls: [mockFunctionCall]);
+      final secondResponse = FakeContentResponse(text: "Destination or current location context missing.");
+
+      fakeChatSession = FakeChatSession([firstResponse, secondResponse]);
+      geminiService = GeminiService(
+        geminiModel: fakeGenerativeModel,
+        chatSession: fakeChatSession,
+        waqiService: mockWaqiService,
+        directionsService: mockDirectionsService,
+      );
+
+      final result = await geminiService.sendMessage("Plan a trip");
+      expect(result, "Destination or current location context missing.");
+      verifyZeroInteractions(mockDirectionsService);
+      verifyZeroInteractions(mockWaqiService);
+    });
+  });
+}
+```

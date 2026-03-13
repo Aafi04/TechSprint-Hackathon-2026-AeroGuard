@@ -3,36 +3,79 @@
 
 import 'dart:convert';
 import 'package:http/http.dart' as http;
-import '../secrets.dart';
+// Removed: import '../secrets.dart'; // WAQI API key is no longer stored client-side
+
+/// Custom exception for WaqiService errors.
+class WaqiServiceException implements Exception {
+  final String message;
+  WaqiServiceException(this.message);
+
+  @override
+  String toString() => 'WaqiServiceException: $message';
+}
 
 class WaqiService {
-  static const String baseUrl = 'https://api.waqi.info/feed';
+  // Use a secure backend proxy endpoint instead of the public WAQI API.
+  // This URL should point to your server-side proxy that manages the WAQI API key.
+  static const String _proxyBaseUrl = 'https://aeroguard-backend.com/api/waqi';
 
-  /// Fetch AQI for the given latitude/longitude and return a small map
-  /// with `aqi`, `city`, `dominentpol` and `timestamp` when available.
+  /// Fetch AQI for the given latitude/longitude from a secure backend proxy.
+  /// The API key is managed by the backend proxy and is not exposed client-side.
+  /// Returns a map with `aqi`, `city`, `dominentpol` and `timestamp` when available.
+  /// Throws [WaqiServiceException] on various errors (HTTP status, malformed JSON, missing data).
   Future<Map<String, dynamic>> getAirQuality(double lat, double lng) async {
-    final String url = '$baseUrl/geo:$lat;$lng/?token=${Secrets.waqiApiKey}';
+    // The backend proxy will handle the API key. Client only sends lat/lng.
+    final String url = '$_proxyBaseUrl?lat=$lat&lng=$lng';
 
     try {
       final response = await http.get(Uri.parse(url));
 
-      if (response.statusCode == 200) {
-        final data = json.decode(response.body);
-
-        if (data['status'] == 'ok') {
-          return {
-            'aqi': data['data']['aqi'], // numeric AQI
-            'city': data['data']['city']['name'], // station name
-            'dominentpol': data['data']['dominentpol'], // e.g. "pm25"
-            'timestamp': data['data']['time']['s'], // last update
-          };
-        }
+      if (response.statusCode != 200) {
+        throw WaqiServiceException('Failed to fetch AQI: HTTP ${response.statusCode}');
       }
-      throw Exception('Failed to load air quality data');
+
+      final data = json.decode(response.body); // This might throw FormatException
+
+      if (data['status'] != 'ok') {
+        throw WaqiServiceException('WAQI proxy returned status: ${data['status']}');
+      }
+
+      final dynamic aqiData = data['data'];
+      if (aqiData == null) {
+        throw WaqiServiceException('Missing "data" field in WAQI response from proxy');
+      }
+
+      final int? aqi = aqiData['aqi'] is int ? aqiData['aqi'] as int : null;
+      if (aqi == null) {
+        throw WaqiServiceException('Missing or invalid "aqi" field in WAQI response');
+      }
+
+      final String? cityName = aqiData['city']?['name'] as String?;
+      if (cityName == null) {
+        throw WaqiServiceException('Missing "city.name" field in WAQI response');
+      }
+
+      final String? dominentpol = aqiData['dominentpol'] as String?;
+      if (dominentpol == null) {
+        throw WaqiServiceException('Missing "dominentpol" field in WAQI response');
+      }
+
+      final String? timestamp = aqiData['time']?['s'] as String?;
+      if (timestamp == null) {
+        throw WaqiServiceException('Missing "time.s" field in WAQI response');
+      }
+
+      return {
+        'aqi': aqi,
+        'city': cityName,
+        'dominentpol': dominentpol,
+        'timestamp': timestamp,
+      };
+    } on FormatException catch (e) {
+      throw WaqiServiceException('Malformed JSON response from proxy: $e');
     } catch (e) {
-      print("Error fetching AQI: $e");
-      // Return a simple error map so callers can handle it
-      return {'aqi': -1, 'error': e.toString()};
+      // Catch any other unexpected errors during HTTP request or processing
+      throw WaqiServiceException('An unexpected error occurred while fetching AQI: $e');
     }
   }
 }

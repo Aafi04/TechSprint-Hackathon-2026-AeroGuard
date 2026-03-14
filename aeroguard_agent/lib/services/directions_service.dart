@@ -10,6 +10,11 @@ class DirectionsService {
   static const String _baseUrl =
       'https://maps.googleapis.com/maps/api/directions/json';
 
+  final http.Client _httpClient;
+
+  DirectionsService({http.Client? httpClient})
+      : _httpClient = httpClient ?? http.Client();
+
   // Fetch up to 2 route summaries (coordinates, distance, duration, etc.)
   Future<List<Map<String, dynamic>>> getDirections(
     LatLng origin,
@@ -22,7 +27,7 @@ class DirectionsService {
         '&key=${Secrets.googleMapsApiKey}';
 
     try {
-      final response = await http.get(Uri.parse(url));
+      final response = await _httpClient.get(Uri.parse(url));
       if (response.statusCode == 200) {
         final data = json.decode(response.body);
         List<Map<String, dynamic>> tempRoutes = [];

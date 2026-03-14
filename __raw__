@@ -1,0 +1,212 @@
+```diff
+--- a/aeroguard_agent/lib/services/gemini_service.dart
++++ b/aeroguard_agent/lib/services/gemini_service.dart
+@@ -66,7 +66,9 @@
+     );
+ 
+     _chat = _model.startChat();
++  } catch (e) {
++    print("Gemini Service Init Error: Failed to start chat session: $e");
++    rethrow;
+   }
+-
+-  Future<String> sendMessage(String message) async {
+-    try {
+-      var response = await _chat.sendMessage(Content.text(message));
+-
+-      final functionCalls = response.functionCalls.toList();
+-      if (functionCalls.isNotEmpty) {
+-        final call = functionCalls.first;
+-        Map<String, dynamic> toolResult = {};
+-
+-        if (call.name == 'get_current_air_quality') {
+-          if (_currentLat != null) {
+-            toolResult = await _waqiService.getAirQuality(
+-              _currentLat!,
+-              _currentLng!,
+-            );
+-          } else {
+-            toolResult = {'error': 'Location context missing'};
+-          }
+-        } else if (call.name == 'plan_trip_to_destination') {
+-          final dest = call.args['destination_name'] as String?;
+-
+-          if (dest != null && _currentLat != null) {
+-            final routes = await _directionsService.getDirections(
+-              LatLng(_currentLat!, _currentLng!),
+-              dest,
+-            );
+-
+-            if (routes.isNotEmpty) {
+-              double destLat = routes[0]['coordinates'].last.latitude;
+-              double destLng = routes[0]['coordinates'].last.longitude;
+-              final destAqiData = await _waqiService.getAirQuality(
+-                destLat,
+-                destLng,
+-              );
+-              final int? destAqi = destAqiData['aqi'] is int
+-                  ? destAqiData['aqi']
+-                  : null;
+-
+-              if (onRouteFound != null) {
+-                List<List<LatLng>> routeCoords = [];
+-                for (var r in routes) {
+-                  routeCoords.add(r['coordinates'] as List<LatLng>);
+-                }
+-                onRouteFound!(routeCoords, destLat, destLng, destAqi);
+-              }
+-
+-              // CALCULATE DIFFERENCES MANUALLY FOR THE AGENT
+-              String diffText = "";
+-              if (routes.length > 1) {
+-                int val1 = routes[0]['duration_value'];
+-                int val2 = routes[1]['duration_value'];
+-                int diffMinutes = ((val2 - val1) / 60).round();
+-                diffText = "+$diffMinutes mins";
+-              }
+-
+-              toolResult = {
+-                'routes_found': routes.length,
+-                'destination_aqi': destAqi,
+-                'primary_route': {
+-                  'summary': routes[0]['summary'],
+-                  'duration': routes[0]['duration'],
+-                  'distance': routes[0]['distance'],
+-                  'tag': 'Fastest (Blue)',
+-                },
+-                'alternative_route': routes.length > 1
+-                    ? {
+-                        'summary': routes[1]['summary'],
+-                        'duration': routes[1]['duration'],
+-                        'distance': routes[1]['distance'],
+-                        'time_difference':
+-                            diffText, // Sending the calculated math
+-                        'tag': 'Cleaner Option (Green)',
+-                      }
+-                    : null,
+-              };
+-            } else {
+-              toolResult = {'error': 'No routes found via API.'};
+-            }
+-          }
+-        }
+-
+-        response = await _chat.sendMessage(
+-          Content.functionResponse(call.name, toolResult),
+-        );
+-      }
+-
+-      return response.text ?? "Analyzing routes...";
+-    } catch (e) {
+-      print("Gemini Service Error: $e");
+-      return "Connection error. Please try again.";
++  }
++
++  Future<String> sendMessage(String message) async {
++    try {
++      var response = await _chat.sendMessage(Content.text(message));
++
++      final functionCalls = response.functionCalls.toList();
++      if (functionCalls.isNotEmpty) {
++        final call = functionCalls.first;
++        Map<String, dynamic> toolResult = {};
++
++        switch (call.name) {
++          case 'get_current_air_quality':
++            toolResult = await _handleGetAirQualityToolCall();
++            break;
++          case 'plan_trip_to_destination':
++            toolResult = await _handlePlanTripToolCall(call.args);
++            break;
++          default:
++            toolResult = {'error': 'Unknown tool call: ${call.name}'};
++        }
++
++        response = await _chat.sendMessage(
++          Content.functionResponse(call.name, toolResult),
++        );
++      }
++
++      return response.text ?? "Analyzing routes...";
++    } catch (e) {
++      print("Gemini Service Error: $e");
++      return "Connection error. Please try again.";
++    }
++  }
++
++  Future<Map<String, dynamic>> _handleGetAirQualityToolCall() async {
++    if (_currentLat != null && _currentLng != null) {
++      return await _waqiService.getAirQuality(_currentLat!, _currentLng!);
++    }
++    return {'error': 'Location context missing'};
++  }
++
++  Future<Map<String, dynamic>> _handlePlanTripToolCall(
++      Map<String, dynamic> args) async {
++    final dest = args['destination_name'] as String?;
++
++    if (dest == null || _currentLat == null || _currentLng == null) {
++      return {'error': 'Destination or current location missing'};
++    }
++
++    try {
++      final routes = await _directionsService.getDirections(
++        LatLng(_currentLat!, _currentLng!),
++        dest,
++      );
++
++      if (routes.isNotEmpty) {
++        double destLat = routes[0]['coordinates'].last.latitude;
++        double destLng = routes[0]['coordinates'].last.longitude;
++        final destAqiData = await _waqiService.getAirQuality(
++          destLat,
++          destLng,
++        );
++        final int? destAqi =
++            destAqiData['aqi'] is int ? destAqiData['aqi'] : null;
++
++        if (onRouteFound != null) {
++          List<List<LatLng>> routeCoords = [];
++          for (var r in routes) {
++            routeCoords.add(r['coordinates'] as List<LatLng>);
++          }
++          onRouteFound!(routeCoords, destLat, destLng, destAqi);
++        }
++
++        String diffText = "";
++        if (routes.length > 1) {
++          int val1 = routes[0]['duration_value'];
++          int val2 = routes[1]['duration_value'];
++          int diffMinutes = ((val2 - val1) / 60).round();
++          diffText = "+$diffMinutes mins";
++        }
++
++        return {
++          'routes_found': routes.length,
++          'destination_aqi': destAqi,
++          'primary_route': {
++            'summary': routes[0]['summary'],
++            'duration': routes[0]['duration'],
++            'distance': routes[0]['distance'],
++            'tag': 'Fastest (Blue)',
++          },
++          'alternative_route': routes.length > 1
++              ? {
++                  'summary': routes[1]['summary'],
++                  'duration': routes[1]['duration'],
++                  'distance': routes[1]['distance'],
++                  'time_difference': diffText,
++                  'tag': 'Cleaner Option (Green)',
++                }
++              : null,
++        };
++      } else {
++        return {'error': 'No routes found via API.'};
++      }
++    } catch (e) {
++      print("Directions Service Error: $e");
++      return {'error': 'Failed to get directions: $e'};
+     }
+   }
+ 
+```

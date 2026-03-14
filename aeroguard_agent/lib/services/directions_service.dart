@@ -24,10 +24,12 @@ class DirectionsService {
     try {
       final response = await http.get(Uri.parse(url));
       if (response.statusCode == 200) {
+        // Attempt to decode JSON, which can throw a FormatException
         final data = json.decode(response.body);
-        List<Map<String, dynamic>> tempRoutes = [];
+        List<Map<String, dynamic>> temp_routes = [];
 
-        if ((data['routes'] as List).isNotEmpty) {
+        // Check if 'routes' key exists, is a List, and is not empty
+        if (data != null && data['routes'] is List && (data['routes'] as List).isNotEmpty) {
           for (var route in (data['routes'] as List)) {
             final leg = route['legs'][0];
             final points = PolylinePoints.decodePolyline(
@@ -37,7 +39,7 @@ class DirectionsService {
                 .map((p) => LatLng(p.latitude, p.longitude))
                 .toList();
 
-            tempRoutes.add({
+            temp_routes.add({
               'coordinates': coords,
               'distance': leg['distance']['text'],
               'duration': leg['duration']['text'],
@@ -53,19 +55,31 @@ class DirectionsService {
           }
 
           // Had to sort by duration value so the fastest route is first, if there are 2
-          tempRoutes.sort(
+          temp_routes.sort(
             (a, b) => (a['duration_value'] as int).compareTo(
               b['duration_value'] as int,
             ),
           );
 
-          return tempRoutes.take(2).toList();
+          return temp_routes.take(2).toList();
+        } else {
+          // Log case where API returns no routes or malformed data
+          print("DirectionsService: No routes found or malformed 'routes' field for URL: $url. Response: ${response.body}");
+          return []; // Return an empty list as a sensible default
         }
+      } else {
+        // Log HTTP error (e.g., 404, 500)
+        print("DirectionsService: HTTP error ${response.statusCode} for URL: $url. Body: ${response.body}");
+        return []; // Return an empty list as a sensible default
       }
-      return [];
+    } on FormatException catch (e) {
+      // Log JSON parsing errors
+      print("DirectionsService: JSON parsing error: $e for URL: $url.");
+      return []; // Return an empty list as a sensible default
     } catch (e) {
-      print("Directions Error: $e");
-      return [];
+      // Catch any other exceptions (e.g., network errors, timeout)
+      print("DirectionsService: Network or unexpected error: $e for URL: $url");
+      return []; // Return an empty list as a sensible default
     }
   }
 }

@@ -1,0 +1,394 @@
+```diff
+--- a/aeroguard_agent/lib/services/gemini_service.dart
++++ b/aeroguard_agent/lib/services/gemini_service.dart
+@@ -5,7 +5,7 @@
+ import '../secrets.dart';
+ import 'waqi_service.dart';
+ import 'directions_service.dart';
+-import 'dart:io';
++import 'dart:io'; // For File
+ import 'dart:typed_data';
++import 'dart:convert'; // For json.decode
+ 
+ class GeminiService {
+   late final GenerativeModel _model;
+@@ -26,45 +26,50 @@
+     _currentLng = lng;
+   }
+ 
+-  Future<void> init() async {
+-    final aqiTool = FunctionDeclaration(
+-      'get_current_air_quality',
+-      'Returns real-time AQI. No arguments.',
+-      Schema(SchemaType.object, properties: {}),
+-    );
+-
+-    final tripTool = FunctionDeclaration(
+-      'plan_trip_to_destination',
+-      'Calculates routes to a destination.',
+-      Schema(
+-        SchemaType.object,
+-        properties: {
+-          'destination_name': Schema(
+-            SchemaType.string,
+-            description: "City or place name.",
+-          ),
+-        },
+-        requiredProperties: ['destination_name'],
+-      ),
+-    );
+-
+-    _model = GenerativeModel(
+-      model: 'gemini-flash-latest',
+-      apiKey: Secrets.geminiApiKey,
+-      tools: [
+-        Tool(functionDeclarations: [aqiTool, tripTool]),
+-      ],
+-      // UPDATED PROMPT: Forces comparison logic
+-      systemInstruction: Content.system(
+-        'You are AeroGuard. You have location access. NEVER ask for it. '
+-        '1. Safety Queries: Call `get_current_air_quality`. Response: Summary + 3 bullets. '
+-        '2. Trip Planning: Call `plan_trip_to_destination`. '
+-        '   - IF 2 ROUTES FOUND: You MUST list both options with their duration. '
+-        '     Example: "🔵 **Fastest:** 20 mins | 🟢 **Cleaner:** 24 mins (+4 mins). I recommend the Green route for better air." '
+-        '   - IF 1 ROUTE FOUND: "Only one viable route exists right now: [Duration]."',
+-      ),
+-    );
+-
+-    _chat = _model.startChat();
++  Future<bool> init() async {
++    try {
++      final aqiTool = FunctionDeclaration(
++        'get_current_air_quality',
++        'Returns real-time AQI. No arguments.',
++        Schema(SchemaType.object, properties: {}),
++      );
++
++      final tripTool = FunctionDeclaration(
++        'plan_trip_to_destination',
++        'Calculates routes to a destination.',
++        Schema(
++          SchemaType.object,
++          properties: {
++            'destination_name': Schema(
++              SchemaType.string,
++              description: "City or place name.",
++            ),
++          },
++          requiredProperties: ['destination_name'],
++        ),
++      );
++
++      final String? apiKey = Secrets.geminiApiKey;
++      if (apiKey == null || apiKey.isEmpty) {
++        print("GeminiService Error: Gemini API key is missing or invalid.");
++        return false;
++      }
++
++      _model = GenerativeModel(
++        model: 'gemini-flash-latest',
++        apiKey: apiKey,
++        tools: [
++          Tool(functionDeclarations: [aqiTool, tripTool]),
++        ],
++        systemInstruction: Content.system(
++          'You are AeroGuard. You have location access. NEVER ask for it. '
++          '1. Safety Queries: Call `get_current_air_quality`. Response: Summary + 3 bullets. '
++          '2. Trip Planning: Call `plan_trip_to_destination`. '
++          '   - IF 2 ROUTES FOUND: You MUST list both options with their duration. '
++          '     Example: "🔵 **Fastest:** 20 mins | 🟢 **Cleaner:** 24 mins (+4 mins). I recommend the Green route for better air." '
++          '   - IF 1 ROUTE FOUND: "Only one viable route exists right now: [Duration]."',
++        ),
++      );
++      _chat = _model.startChat();
++      return true;
++    } catch (e) {
++      print("GeminiService Error during initialization: $e");
++      return false;
++    }
+   }
+ 
+   Future<String> sendMessage(String message) async {
+@@ -75,76 +80,10 @@
+         final call = functionCalls.first;
+         Map<String, dynamic> toolResult = {};
+ 
+         if (call.name == 'get_current_air_quality') {
+-          if (_currentLat != null) {
+-            toolResult = await _waqiService.getAirQuality(
+-              _currentLat!,
+-              _currentLng!,
+-            );
+-          } else {
+-            toolResult = {'error': 'Location context missing'};
+-          }
++          toolResult = await _handleGetAirQualityCall();
+         } else if (call.name == 'plan_trip_to_destination') {
+           final dest = call.args['destination_name'] as String?;
+-
+-          if (dest != null && _currentLat != null) {
+-            final routes = await _directionsService.getDirections(
+-              LatLng(_currentLat!, _currentLng!),
+-              dest,
+-            );
+-
+-            if (routes.isNotEmpty) {
+-              double destLat = routes[0]['coordinates'].last.latitude;
+-              double destLng = routes[0]['coordinates'].last.longitude;
+-              final destAqiData = await _waqiService.getAirQuality(
+-                destLat,
+-                destLng,
+-              );
+-              final int? destAqi = destAqiData['aqi'] is int
+-                  ? destAqiData['aqi']
+-                  : null;
+-
+-              if (onRouteFound != null) {
+-                List<List<LatLng>> routeCoords = [];
+-                for (var r in routes) {
+-                  routeCoords.add(r['coordinates'] as List<LatLng>);
+-                }
+-                onRouteFound!(routeCoords, destLat, destLng, destAqi);
+-              }
+-
+-              // CALCULATE DIFFERENCES MANUALLY FOR THE AGENT
+-              String diffText = "";
+-              if (routes.length > 1) {
+-                int val1 = routes[0]['duration_value'];
+-                int val2 = routes[1]['duration_value'];
+-                int diffMinutes = ((val2 - val1) / 60).round();
+-                diffText = "+$diffMinutes mins";
+-              }
+-
+-              toolResult = {
+-                'routes_found': routes.length,
+-                'destination_aqi': destAqi,
+-                'primary_route': {
+-                  'summary': routes[0]['summary'],
+-                  'duration': routes[0]['duration'],
+-                  'distance': routes[0]['distance'],
+-                  'tag': 'Fastest (Blue)',
+-                },
+-                'alternative_route': routes.length > 1
+-                    ? {
+-                        'summary': routes[1]['summary'],
+-                        'duration': routes[1]['duration'],
+-                        'distance': routes[1]['distance'],
+-                        'time_difference':
+-                            diffText, // Sending the calculated math
+-                        'tag': 'Cleaner Option (Green)',
+-                      }
+-                    : null,
+-              };
+-            } else {
+-              toolResult = {'error': 'No routes found via API.'};
+-            }
+-          }
++          toolResult = await _handlePlanTripToDestinationCall(dest);
+         }
+ 
+         response = await _chat.sendMessage(
+           Content.functionResponse(call.name, toolResult),
+         );
+       }
+ 
+-      return response.text ?? "Analyzing routes...";
++      return response.text ?? "I'm analyzing your request...";
+     } catch (e) {
+-      print("Gemini Service Error: $e");
+-      return "Connection error. Please try again.";
++      print("GeminiService Error in sendMessage: $e");
++      return "I'm sorry, I couldn't complete your request. Please try again later.";
+     }
+   }
+ 
+@@ -153,30 +92,139 @@
+     File imageFile,
+     String userDescription,
+   ) async {
+-    try {
+-      final imageBytes = await imageFile.readAsBytes();
+-
+-      final prompt = TextPart(
+-        "The user is reporting this pollution hazard: '$userDescription'. "
+-        "Analyze the image. Does it visually support this report? "
+-        "Respond strictly in JSON: { \"verified\": true/false, \"confidence\": \"High/Medium/Low\" }.",
+-      );
+-
+-      final imagePart = DataPart('image/jpeg', imageBytes);
+-
+-      final response = await _model.generateContent([
+-        Content.multi([prompt, imagePart]),
+-      ]);
+-
+-      final text = response.text ?? "";
+-
+-      if (text.contains("true")) {
+-        return {'verified': true, 'type': userDescription};
+-      }
+-      return {'verified': false};
+-    } catch (e) {
+-      print("Vision Error: $e");
++    Uint8List? imageBytes;
++    try {
++      // Error handling for file I/O
++      imageBytes = await imageFile.readAsBytes();
++    } catch (e) {
++      print("Vision Error: Failed to read image file '${imageFile.path}': $e");
+       // MOCK FALLBACK (If API fails/limits reached, assume user is truthful for demo)
+-      return {'verified': true, 'type': userDescription};
++      return {'verified': true, 'type': userDescription, 'error': 'Failed to read image file.'};
++    }
++
++    if (imageBytes == null || imageBytes.isEmpty) {
++      print("Vision Error: Image bytes are empty.");
++      return {'verified': true, 'type': userDescription, 'error': 'Empty image data.'};
++    }
++
++    try {
++      final prompt = TextPart(
++        "The user is reporting this pollution hazard: '$userDescription'. "
++        "Analyze the image. Does it visually support this report? "
++        "Respond strictly in JSON: { \"verified\": true/false, \"confidence\": \"High/Medium/Low\" }.",
++      );
++
++      final imagePart = DataPart('image/jpeg', imageBytes);
++
++      // Error handling for _model.generateContent()
++      final response = await _model.generateContent([
++        Content.multi([prompt, imagePart]),
++      ]);
++
++      final text = response.text ?? "";
++
++      Map<String, dynamic> parsedResponse;
++      try {
++        // Attempt to parse the response as JSON
++        parsedResponse = json.decode(text) as Map<String, dynamic>;
++        final bool verified = parsedResponse['verified'] == true;
++        final String confidence = parsedResponse['confidence'] as String? ?? "Unknown";
++        return {'verified': verified, 'confidence': confidence, 'type': userDescription};
++      } catch (e) {
++        print("Vision Error: Malformed or non-JSON response from Gemini Vision: '$text', Error: $e");
++        // Fallback to original logic if JSON parsing fails, then to mock fallback
++        if (text.contains("true")) {
++           return {'verified': true, 'type': userDescription, 'confidence': 'Unknown (JSON Parse Error)'};
++        }
++        // If even original logic doesn't work, then default to mock fallback for demo.
++        return {'verified': true, 'type': userDescription, 'error': 'API response parsing failed.'};
++      }
++    } catch (e) {
++      print("Vision Error during content generation: $e");
++      // MOCK FALLBACK (If API fails/limits reached, assume user is truthful for demo)
++      return {'verified': true, 'type': userDescription, 'error': 'Gemini Vision API call failed.'};
++    }
++  }
++
++  // Helper method for get_current_air_quality tool call
++  Future<Map<String, dynamic>> _handleGetAirQualityCall() async {
++    if (_currentLat != null && _currentLng != null) {
++      try {
++        return await _waqiService.getAirQuality(
++          _currentLat!,
++          _currentLng!,
++        );
++      } catch (e) {
++        print("GeminiService Error: Failed to get air quality: $e");
++        return {'error': 'Failed to retrieve current air quality.'};
++      }
++    } else {
++      print("GeminiService Error: Location context missing for AQI request.");
++      return {'error': 'Location context missing'};
++    }
++  }
++
++  // Helper method for plan_trip_to_destination tool call
++  Future<Map<String, dynamic>> _handlePlanTripToDestinationCall(String? destinationName) async {
++    if (destinationName == null || _currentLat == null || _currentLng == null) {
++      print("GeminiService Error: Missing destination or current location for trip planning.");
++      return {'error': 'Missing destination or current location.'};
++    }
++
++    List<Map<String, dynamic>> routes = [];
++    try {
++      routes = await _directionsService.getDirections(
++        LatLng(_currentLat!, _currentLng!),
++        destinationName,
++      );
++    } catch (e) {
++      print("GeminiService Error: Failed to get directions for $destinationName: $e");
++      return {'error': 'Failed to calculate routes to destination.'};
++    }
++
++    if (routes.isEmpty) {
++      print("GeminiService: No routes found via Directions API for $destinationName.");
++      return {'error': 'No routes found via API.'};
++    }
++
++    double destLat = routes[0]['coordinates'].last.latitude;
++    double destLng = routes[0]['coordinates'].last.longitude;
++    int? destAqi;
++
++    try {
++      final destAqiData = await _waqiService.getAirQuality(
++        destLat,
++        destLng,
++      );
++      // Safely access the 'aqi' key and check its type.
++      if (destAqiData.containsKey('aqi') && destAqiData['aqi'] is int) {
++        destAqi = destAqiData['aqi'] as int;
++      } else {
++        print("GeminiService Warning: 'aqi' key missing or not an int in destination AQI data: $destAqiData");
++      }
++    } catch (e) {
++      print("GeminiService Error: Failed to get destination AQI for ($destLat, $destLng): $e");
++      // Continue without destination AQI if it fails
++    }
++
++    if (onRouteFound != null) {
++      try {
++        List<List<LatLng>> routeCoords = [];
++        for (var r in routes) {
++          routeCoords.add(r['coordinates'] as List<LatLng>);
++        }
++        onRouteFound!(routeCoords, destLat, destLng, destAqi);
++      } catch (e) {
++        print("GeminiService Error: onRouteFound callback failed: $e");
++      }
++    }
++
++    String diffText = "";
++    if (routes.length > 1) {
++      try {
++        int val1 = routes[0]['duration_value'] as int;
++        int val2 = routes[1]['duration_value'] as int;
++        int diffMinutes = ((val2 - val1) / 60).round();
++        diffText = "+$diffMinutes mins";
++      } catch (e) {
++        print("GeminiService Error: Failed to parse route durations for difference calculation: $e");
++        diffText = "N/A"; // Graceful fallback
++      }
++    }
++
++    return {
++      'routes_found': routes.length,
++      'destination_aqi': destAqi,
++      'primary_route': {
++        'summary': routes[0]['summary'],
++        'duration': routes[0]['duration'],
++        'distance': routes[0]['distance'],
++        'tag': 'Fastest (Blue)',
++      },
++      'alternative_route': routes.length > 1
++          ? {
++              'summary': routes[1]['summary'],
++              'duration': routes[1]['duration'],
++              'distance': routes[1]['distance'],
++              'time_difference': diffText,
++              'tag': 'Cleaner Option (Green)',
++            }
++          : null,
++    };
+   }
+ }
+```

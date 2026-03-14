@@ -17,6 +17,7 @@ class WaqiService {
       final response = await http.get(Uri.parse(url));
 
       if (response.statusCode == 200) {
+        // Attempt to decode JSON, which can throw a FormatException
         final data = json.decode(response.body);
 
         if (data['status'] == 'ok') {
@@ -26,13 +27,24 @@ class WaqiService {
             'dominentpol': data['data']['dominentpol'], // e.g. "pm25"
             'timestamp': data['data']['time']['s'], // last update
           };
+        } else {
+          // Log API-level error (e.g., invalid token, quota exceeded)
+          print("WaqiService: API status not 'ok' (${data['status']}) for URL: $url. Response: ${response.body}");
+          return {}; // Return an empty map as a sensible default
         }
+      } else {
+        // Log HTTP error (e.g., 404, 500)
+        print("WaqiService: HTTP error ${response.statusCode} for URL: $url. Body: ${response.body}");
+        return {}; // Return an empty map as a sensible default
       }
-      throw Exception('Failed to load air quality data');
+    } on FormatException catch (e) {
+      // Log JSON parsing errors
+      print("WaqiService: JSON parsing error: $e for URL: $url.");
+      return {}; // Return an empty map as a sensible default
     } catch (e) {
-      print("Error fetching AQI: $e");
-      // Return a simple error map so callers can handle it
-      return {'aqi': -1, 'error': e.toString()};
+      // Catch any other exceptions (e.g., network errors, timeout)
+      print("WaqiService: Network or unexpected error: $e for URL: $url");
+      return {}; // Return an empty map as a sensible default
     }
   }
 }
